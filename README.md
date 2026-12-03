@@ -36,9 +36,10 @@ Local replay implementing the exact fill model of the kit's
 product price impact against the bar's open depth, fills at the next
 bar's open):
 
-- Net PnL: **+$7.68** on the frozen 24h dev window (gate: > $0)
-- Trades: **27** (race guardrail: at least 20)
-- Max drawdown: **0.98%** (race guardrail: at most 25%)
+- Net PnL: **+$11.90** on the frozen 24h dev window (gate: > $0; v1: +$7.68)
+- Trades: **30** (race guardrail: at least 20; v1: 27)
+- Max drawdown: **0.95%** (race guardrail: at most 25%; v1: 0.98%)
+- Halves (fresh start each half): H1 **+$12.57**, H2 **-$0.68** (v1: +$8.65 / -$0.92)
 
 ## Layout
 

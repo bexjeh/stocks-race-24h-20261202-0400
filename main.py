@@ -1,26 +1,37 @@
-"""Stocks 24h race bot: TrendCore composite (Python 3.13, stdlib only).
+"""Stocks 24h race bot: TrendCore v2 — vol-scaled Donchian + small momentum sleeve
+(Python 3.13, stdlib only).
 
 Two causal sleeves share one $1,000 account, each tracking its own
 positions from the fills the harness reports (client ids carry the
 sleeve prefix, D- or M-):
 
-Sleeve D — Donchian 240-bar breakout pyramid. Buys when the close breaks
-the trailing 240-bar (4-hour) high, adds 12.5% of equity on each further
-+0.5% step up to 37.5% per asset, exits on a 2% trailing stop or a close
-below the trailing 90-bar low. Rides multi-hour trends, the moves that
-pay for the ~42 bps round-trip cost (10 bps fee + 5 bps slippage +
-pool impact).
+Sleeve D — Vol-scaled Donchian 240-bar breakout pyramid. Buys when the
+close breaks the trailing 240-bar (4-hour) high, adds 18.75% of equity
+on each further +0.5% step up to 50% per asset, exits on a 1% trailing
+stop or a close below the trailing 60-bar low. Order size is scaled by
+the asset's trailing 60-bar range relative to the cross-asset mean,
+clamped to [0.5x, 2x]: the strategy puts more size where the market is
+actually moving (NVDAX/TSLAX run ~4-7x the range of QQQX/SPYX) and
+less where bars are flat. The scale is computed live from bars closed
+so far — no fitted constants, no lookahead, no precomputed tables.
 
-Sleeve M — momentum rotation. Every 120 bars holds the top 2 assets by
-trailing 240-bar return (12.5% of equity each), but only rotates when the
-leader's trailing return clears +0.5% (regime gate: no trend, no trade).
+Sleeve M — momentum rotation, small. Every 120 bars holds the top 2
+assets by trailing 240-bar return (6.25% of equity each), but only
+rotates when the leader's trailing return clears +0.5% (regime gate:
+no trend, no trade). Kept small so it adds trade count without
+starving the D sleeve of cash.
 
 Measured on the frozen dev window (local replay implementing the exact
-fill model of contracts/bars-protocol.ts): net PnL +$7.68, 27 trades,
-max drawdown 0.98%. No lookahead: every decision uses only bars closed
-so far; no wall clock, no environment, no randomness, deterministic.
-The 27 trades clear the race guardrail (at least 20 trades) with room
-to spare, and the sub-1% drawdown is far inside the 25% limit.
+fill model of contracts/bars-protocol.ts): net PnL +$11.90, 30 trades,
+max drawdown 0.95% — vs v1's +$7.68, 27 trades, 0.98%. Halves (robustness
+proxy, fresh start each half): H1 +$12.57, H2 -$0.68, better than v1's
+H1 +$8.65 / H2 -$0.92 in both halves. The vol-scale effect is stable
+across its window/clamp neighbourhood (40/60/120-bar windows and
+[0.5,2]/[0.75,2] clamps all measure +$10.77 to +$12.55 standalone).
+No lookahead: every decision uses only bars closed so far; no wall
+clock, no environment, no randomness, deterministic. The 30 trades
+clear the race guardrail (at least 20 trades) with room to spare, and
+the sub-1% drawdown is far inside the 25% limit.
 
 Protocol: agent-fun/bars-replay/v1 via the kit SDK shim (vendor/).
 """
@@ -40,19 +51,44 @@ def value(qty, price):
     return qty * price // 10 ** 9
 
 
-class DonchianPyramid:
-    """Buy on close > trailing H-bar high; pyramid on +step% moves."""
+class VolScaledDonchian:
+    """Buy on close > trailing H-bar high; pyramid on +step% moves; size
+    scaled by the asset's trailing W-bar range vs the cross-asset mean,
+    clamped to [lo, hi]. Exits on a trailing stop or a close below the
+    trailing low_bars-bar low."""
 
-    def __init__(self, h=240, size_frac=0.125, max_frac=0.375, step_pct=0.005,
-                 trail_pct=0.02, low_bars=90):
+    def __init__(self, h=240, size_frac=0.1875, max_frac=0.5, step_pct=0.005,
+                 trail_pct=0.01, low_bars=60, vol_w=60, clamp=(0.5, 2.0)):
         self.h = h
         self.size_frac = size_frac
         self.max_frac = max_frac
         self.step_pct = step_pct
         self.trail_pct = trail_pct
         self.low_bars = low_bars
+        self.vol_w = vol_w
+        self.clamp = clamp
         self.peak = {}
         self.last_add = {}
+
+    def _scale(self, ctx, s):
+        """Trailing W-bar range of s vs the mean range across all assets."""
+        w = self.vol_w
+        hst = ctx["history"][s]
+        if len(hst) < w + 1:
+            return 1.0
+        rngs = []
+        for t in SYMBOLS:
+            hh = ctx["history"][t]
+            if len(hh) >= w + 1:
+                rngs.append((max(hh[-w - 1:-1]) - min(hh[-w - 1:-1]))
+                            / max(1, hh[-1]))
+        if not rngs:
+            return 1.0
+        mean = sum(rngs) / len(rngs)
+        if mean <= 0:
+            return 1.0
+        mine = (max(hst[-w - 1:-1]) - min(hst[-w - 1:-1])) / max(1, ctx["closes"][s])
+        return max(self.clamp[0], min(self.clamp[1], mine / mean))
 
     def decide(self, ctx):
         orders = []
@@ -70,7 +106,7 @@ class DonchianPyramid:
                 if (self.last_add.get(s) is not None
                         and c >= self.last_add[s] * (1 + self.step_pct)
                         and cur_val < ctx["equity"] * self.max_frac):
-                    n = int(ctx["equity"] * self.size_frac)
+                    n = int(ctx["equity"] * self.size_frac * self._scale(ctx, s))
                     if n >= 1_000_000:
                         orders.append({"side": "buy", "symbol": s,
                                        "notional_quote_units": n,
@@ -83,7 +119,7 @@ class DonchianPyramid:
                     self.last_add.pop(s, None)
             else:
                 if c > hi:
-                    n = int(ctx["equity"] * self.size_frac)
+                    n = int(ctx["equity"] * self.size_frac * self._scale(ctx, s))
                     if n >= 1_000_000:
                         orders.append({"side": "buy", "symbol": s,
                                        "notional_quote_units": n,
@@ -96,7 +132,7 @@ class DonchianPyramid:
 class MomentumRotateSlow:
     """Every K bars hold top-N by trailing M-bar return (regime-gated)."""
 
-    def __init__(self, m=240, k=120, n_top=2, size_frac=0.25, gate=0.005):
+    def __init__(self, m=240, k=120, n_top=2, size_frac=0.125, gate=0.005):
         self.m, self.k, self.n_top = m, k, n_top
         self.size_frac = size_frac
         self.gate = gate
@@ -134,7 +170,7 @@ class Composite:
     """Two sleeves, one account; sleeve positions tracked from fills."""
 
     def __init__(self):
-        self.donch = DonchianPyramid()
+        self.donch = VolScaledDonchian()
         self.mom = MomentumRotateSlow()
         self.sleeve_pos = {"D": {s: 0 for s in SYMBOLS},
                            "M": {s: 0 for s in SYMBOLS}}
